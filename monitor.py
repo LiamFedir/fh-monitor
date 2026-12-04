@@ -114,7 +114,7 @@ class FreelancehuntClient:
                 result.append((int(item["id"]), name))
         return result
 
-    def projects(self, skill_ids, max_pages):
+    def projects(self, skill_ids, max_pages, max_age_minutes=None):
         params = {}
         if skill_ids:
             params["filter[skill_id]"] = ",".join(str(i) for i in skill_ids)
@@ -123,8 +123,15 @@ class FreelancehuntClient:
             payload = self.get("/projects", params)
             items = payload.get("data") or []
             yield from items
-            if not items or not (payload.get("links") or {}).get("next"):
+            if not items:
                 break
+            if max_age_minutes:
+                # stop paging once the whole page is older than the age limit
+                dates = [parse_dt((i.get("attributes") or {}).get("published_at")) for i in items]
+                dates = [d for d in dates if d]
+                now = datetime.now(timezone.utc)
+                if dates and all((now - d).total_seconds() > max_age_minutes * 60 for d in dates):
+                    break
 
 
 # ---------------------------------------------------------------- Telegram
@@ -259,7 +266,7 @@ def format_message(item, now, desc_len, tz):
 # ---------------------------------------------------------------- filtering
 
 def resolve_skill_ids(client, config):
-    explicit = [int(i) for i in config.get("skill_ids") or []]
+    explicit = [int(i) for i in config.get("skill_ids") or []]  # list or {"id": "name"}
     if explicit:
         return explicit, None
     matcher = phrase_regex(config.get("skill_keywords") or [])
@@ -340,7 +347,8 @@ def main():
 
     candidates = []
     total = 0
-    for item in client.projects(skill_ids, int(config.get("max_pages", 3))):
+    for item in client.projects(skill_ids, int(config.get("max_pages", 3)),
+                                int(config.get("max_age_minutes") or 0)):
         total += 1
         pid = int(item.get("id"))
         if pid in seen or any(pid == c[0] for c in candidates):
