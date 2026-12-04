@@ -9,6 +9,10 @@ on:
         description: "Только показать в логе, не отправлять в Telegram"
         type: boolean
         default: false
+      test_message:
+        description: "Только отправить в Telegram «Монитор работает ✅» (проверка связи)"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -36,9 +40,17 @@ jobs:
           FH_TOKEN: ${{ secrets.FH_TOKEN }}
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
-        run: python monitor.py ${{ inputs.dry_run && '--dry-run' || '' }}
+        run: |
+          if [ "${{ inputs.test_message }}" = "true" ]; then
+            python monitor.py --test-message
+          elif [ "${{ inputs.dry_run }}" = "true" ]; then
+            python monitor.py --dry-run
+          else
+            python monitor.py
+          fi
 
       - name: Commit seen.json
+        if: always() && inputs.test_message != true
         run: |
           if git diff --quiet -- seen.json; then
             echo "seen.json unchanged"

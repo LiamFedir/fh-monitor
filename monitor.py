@@ -280,41 +280,63 @@ def resolve_skill_ids(client, config):
 
 
 def check_project(item, config, stop_re, skill_ids, skill_matcher, now):
-    """Return None if the project passes, otherwise the reason it was rejected."""
+    """Return None if the project passes, otherwise (reason_key, detail)."""
     attrs = item.get("attributes") or {}
     bids = attrs.get("bid_count") or 0
     if bids > int(config.get("max_bids", 15)):
-        return f"bids={bids}"
+        return "bids", f"ставок {bids}"
 
     max_age = config.get("max_age_minutes")
     published = parse_dt(attrs.get("published_at"))
     if max_age and published and (now - published).total_seconds() > int(max_age) * 60:
-        return "too old"
+        return "age", f"опубликован {int((now - published).total_seconds() // 60)} мин назад"
 
     if config.get("only_with_budget") and not (attrs.get("budget") or {}).get("amount"):
-        return "no budget"
+        return "budget", "без бюджета"
 
     allowed_status = config.get("status_ids") or []
     status = (attrs.get("status") or {}).get("id")
     if allowed_status and status is not None and status not in allowed_status:
-        return f"status={status}"
+        return "status", f"статус {status}"
 
     project_skills = attrs.get("skills") or []
     if skill_ids:
         if project_skills and not any(s.get("id") in skill_ids for s in project_skills):
-            return "skills"
+            return "skills", ", ".join(s.get("name", "") for s in project_skills)
     elif skill_matcher and not any(skill_matcher.search(s.get("name", "")) for s in project_skills):
-        return "skills"
+        return "skills", ", ".join(s.get("name", "") for s in project_skills)
 
     if stop_re:
         text = f"{attrs.get('name', '')}\n{attrs.get('description', '') or attrs.get('description_html', '')}"
         m = stop_re.search(text)
         if m:
-            return f"stop word '{m.group(0)}'"
+            return "stop", f"стоп-слово «{m.group(0)}»"
     return None
 
 
 # ---------------------------------------------------------------- main
+
+SKIP_LABELS = {
+    "skills": "категория",
+    "bids": "ставки",
+    "stop": "стоп-слова",
+    "seen": "уже отправлен",
+    "age": "слишком старый",
+    "budget": "без бюджета",
+    "status": "статус",
+}
+
+TEST_MESSAGE = "Монитор работает ✅"
+
+
+def test_message():
+    ok = send_telegram(env("TG_TOKEN"), env("TG_CHAT_ID"), TEST_MESSAGE)
+    if ok:
+        log("Test message sent to Telegram")
+    else:
+        log("ERROR: test message was not delivered, see the Telegram error above")
+        sys.exit(1)
+
 
 def list_skills():
     client = FreelancehuntClient(env("FH_TOKEN"))
@@ -325,6 +347,9 @@ def list_skills():
 def main():
     if "--list-skills" in sys.argv:
         list_skills()
+        return
+    if "--test-message" in sys.argv:
+        test_message()
         return
 
     dry_run = "--dry-run" in sys.argv
@@ -347,25 +372,29 @@ def main():
 
     candidates = []
     total = 0
+    skipped = {key: 0 for key in SKIP_LABELS}
     for item in client.projects(skill_ids, int(config.get("max_pages", 3)),
                                 int(config.get("max_age_minutes") or 0)):
         total += 1
         pid = int(item.get("id"))
-        if pid in seen or any(pid == c[0] for c in candidates):
-            continue
-        reason = check_project(item, config, stop_re, skill_ids, skill_matcher, now)
         name = (item.get("attributes") or {}).get("name", "")
-        if reason:
-            log(f"skip {pid}: {reason} | {name}")
+        if pid in seen or any(pid == c[0] for c in candidates):
+            skipped["seen"] += 1
+            log(f"skip {pid}: уже отправлен | {name}")
+            continue
+        rejected = check_project(item, config, stop_re, skill_ids, skill_matcher, now)
+        if rejected:
+            key, detail = rejected
+            skipped[key] += 1
+            log(f"skip {pid}: {SKIP_LABELS[key]} ({detail}) | {name}")
             continue
         candidates.append((pid, item))
 
     # oldest first so the newest ends up at the bottom of the chat
     candidates.sort(key=lambda c: parse_dt((c[1].get("attributes") or {}).get("published_at"))
                     or now)
-    log(f"Fetched {total} projects, {len(candidates)} new matching")
 
-    sent = 0
+    sent = failed = 0
     for pid, item in candidates:
         text = format_message(item, now, desc_len, tz)
         if dry_run:
@@ -377,13 +406,29 @@ def main():
             sent += 1
             time.sleep(1)
         else:
+            failed += 1
             log(f"Failed to send project {pid}, will retry next run")
 
     if not dry_run:
         with open(SEEN_PATH, "w", encoding="utf-8") as f:
             json.dump(seen_list[-SEEN_LIMIT:], f)
             f.write("\n")
-    log(f"Sent {sent} messages")
+
+    log("")
+    log("===== ИТОГ ЗАПУСКА =====")
+    log(f"Получено с API:   {total}")
+    log(f"Отсеяно всего:    {sum(skipped.values())}")
+    for key, label in SKIP_LABELS.items():
+        log(f"  - {label + ':':<17} {skipped[key]}")
+    log(f"Подходящих:       {len(candidates)}")
+    if dry_run:
+        log("Отправлено:       0 (dry_run, в Telegram не отправлялось)")
+    else:
+        log(f"Отправлено:       {sent}")
+        if failed:
+            log(f"Ошибок отправки:  {failed}")
+    if failed:
+        sys.exit(1)  # make the run red so delivery problems are visible
 
 
 if __name__ == "__main__":
